@@ -1,0 +1,787 @@
+import { randomUUID } from 'node:crypto'
+import { check, integer, record } from '@ra2remake/engine/packages/contracts/data.js'
+import { localMatch, type LocalMatch, type Archive } from '@ra2remake/engine/apps/local-match.js'
+import {
+  defeatViews,
+  missingMods,
+  networkVersion,
+  type ClientMessage,
+  type CreateRoom,
+  type Room,
+  type ModRef,
+  type ServerMessage,
+  spectatorLimit,
+  type ViewGrant,
+} from '@ra2remake/engine/apps/network.js'
+import { arrange, customize, occupied, owns, policies, roster, slot, unready } from './roster.js'
+import { encodeFrame } from '@ra2remake/engine/apps/network-output.js'
+import type { Delta } from '@ra2remake/engine/packages/output/index.js'
+import type { Row, Info, Signal } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Content } from './content.js'
+import type { Library, StoredRoom } from './storage.js'
+
+export interface Peer {
+  send: (message: ServerMessage) => void
+  user: string
+  mods: ModRef[]
+  maps: Set<string>
+  room?: string
+  lastChat?: number
+  lastSave?: number
+}
+type Prepared = ReturnType<Content['prepare']>
+type Table = {
+  room: Room
+  setup: CreateRoom
+  prepared: Prepared
+  source?: Archive
+  game?: LocalMatch
+  subscriptions: Map<string, { close: () => void; flush: () => void }>
+  rate: number
+  next: number
+  deadline: number
+  checkpoint: number
+}
+const label = (s: unknown, max: number) => {
+  check(typeof s === 'string', 'INVALID_NAME')
+  const name = s.normalize('NFC').trim()
+  check(
+    name.length &&
+      name.length <= max &&
+      !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(name),
+    'INVALID_NAME',
+  )
+  return name
+}
+function checkSetup(setup: CreateRoom) {
+  check(record(setup) && record(setup.settings), 'INVALID_ROOM')
+  setup.name = label(setup.name, 48)
+  check(typeof setup.map === 'string' && /^[a-f0-9]{64}$/.test(setup.map), 'INVALID_MAP')
+  check(
+    Array.isArray(setup.enabled) &&
+      setup.enabled.length > 0 &&
+      setup.enabled.length <= 256 &&
+      setup.enabled.every((id) => typeof id === 'string') &&
+      new Set(setup.enabled).size === setup.enabled.length,
+    'INVALID_MODS',
+  )
+  integer(setup.seed, 'seed', 0, 0xffffffff)
+  const { slots, colors } = setup
+  check(
+    Array.isArray(slots) &&
+      slots.length >= 2 &&
+      slots.length <= 16 &&
+      slots.every((id) => typeof id === 'string' && id.length <= 96),
+    'INVALID_SLOTS',
+  )
+  check(
+    Array.isArray(colors) &&
+      (!colors.length ||
+        (colors.length === slots.length + 1 &&
+          new Set(colors.slice(1).map((c) => String(c).toLowerCase())).size === slots.length &&
+          colors.every((c) => typeof c === 'string' && /^#[a-f0-9]{6}$/i.test(c)))),
+    'INVALID_COLORS',
+  )
+  check(slots[integer(setup.seat, 'seat', 1, slots.length) - 1] === 'open', 'SEAT_NOT_OPEN')
+}
+function requireMods(peer: Peer, mods: ModRef[], map: string) {
+  const missing = missingMods(mods, peer.mods)
+  if (missing.length) {
+    peer.send({ type: 'error', code: 'MISSING_MODS', missing })
+    return false
+  }
+  check(peer.maps.has(map), 'MISSING_MAP')
+  return true
+}
+
+export class Rooms {
+  private readonly users = new Map<string, Peer>()
+  private readonly tables = new Map<string, Table>()
+  constructor(
+    private readonly content: Content,
+    private readonly library: Library,
+  ) {}
+  private list(p: Peer) {
+    p.send({
+      type: 'rooms',
+      rooms: [...this.tables.values()].map((t) => t.room).filter((r) => r.phase !== 'ended'),
+    })
+  }
+  private publish(t: Table) {
+    for (const peer of this.users.values()) {
+      if (peer.room === t.room.id) peer.send({ type: 'room', room: t.room })
+      else if (!peer.room) this.list(peer)
+    }
+  }
+  private hello(p: Peer, msg: Extract<ClientMessage, { type: 'hello' }>) {
+    check(!p.user, 'ALREADY_CONNECTED')
+    check(msg.version === networkVersion, 'INCOMPATIBLE_PROTOCOL')
+    const user = label(msg.user, 32)
+    check(!this.users.has(user), 'NAME_IN_USE')
+    const { mods, maps } = msg
+    check(
+      Array.isArray(mods) &&
+        mods.length <= 512 &&
+        mods.every(
+          (m) =>
+            record(m) &&
+            typeof m.id === 'string' &&
+            typeof m.version === 'string' &&
+            typeof m.digest === 'string',
+        ) &&
+        new Set(mods.map((m) => m.id)).size === mods.length,
+      'INVALID_MODS',
+    )
+    check(
+      Array.isArray(maps) &&
+        maps.length <= 30000 &&
+        maps.every((h) => typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)),
+      'INVALID_MAPS',
+    )
+    const supported = this.content.mods.filter((m) => !missingMods([m], mods).length)
+    const available = new Set(maps)
+    this.library.login(user)
+    p.user = user
+    p.mods = supported
+    p.maps = new Set(this.content.maps.filter((id) => available.has(id)))
+    this.users.set(user, p)
+    p.send({
+      type: 'welcome',
+      version: networkVersion,
+      user,
+      mods: supported,
+      maps: [...p.maps],
+      bots: this.content.bots
+        .filter((bot) => supported.some((m) => m.id === bot.owner))
+        .map(({ owner, id, label, preferred }) => ({ owner, id, label, preferred })),
+    })
+    this.list(p)
+  }
+  private members(t: Table) {
+    return [...this.users.values()].filter((p) => p.room === t.room.id)
+  }
+  private broadcast(t: Table, message: ServerMessage) {
+    for (const p of this.members(t)) p.send(message)
+  }
+  private drop(t: Table, user: string, reason = 'KICKED') {
+    const p = this.users.get(user)
+    t.subscriptions.get(user)?.close()
+    t.subscriptions.delete(user)
+    t.room.audience = t.room.audience.filter((s) => s.user !== user)
+    if (p && p.room === t.room.id) {
+      delete p.room
+      p.send({ type: 'left', reason })
+    }
+  }
+  private compatible(p: Peer, setup: CreateRoom, required?: ModRef[]) {
+    checkSetup(setup)
+    const missing = setup.enabled.filter((id) => !p.mods.some((m) => m.id === id))
+    if (missing.length) {
+      p.send({ type: 'error', code: 'MISSING_MODS', missing })
+      return
+    }
+    const mods = setup.enabled.map((id) => p.mods.find((m) => m.id === id)!)
+    if (!requireMods(p, required ?? mods, setup.map)) return
+    return mods
+  }
+  private create(p: Peer, setup: CreateRoom, resume?: { archive: Archive; config: StoredRoom }) {
+    check(!p.room && this.tables.size < 64, 'ROOM_UNAVAILABLE')
+    const mods = this.compatible(p, setup, resume?.config.mods)
+    if (!mods) return
+    const prepared = this.content.prepare(setup)
+    const seats = roster(this.content, setup)
+    for (const s of seats) {
+      if (s.bot) check(prepared.bots.includes(s.bot), 'UNKNOWN_BOT')
+      const user = resume
+        ? resume.config.seats[s.player - 1]?.user
+        : s.player === setup.seat
+          ? p.user
+          : undefined
+      if (user) Object.assign(s, { user, connected: user === p.user })
+    }
+    const room: Room = {
+      id: randomUUID(),
+      name: setup.name,
+      mods,
+      host: p.user,
+      revision: 1,
+      audience: [],
+      seed: setup.seed,
+      policies: policies(setup),
+      launch: prepared.launch,
+      seats,
+      bots: prepared.bots,
+      phase: 'lobby',
+      ...(resume ? { restored: resume.archive.end } : {}),
+    }
+    check(owns(room, p.user), 'NOT_A_PARTICIPANT')
+    const t: Table = {
+      room,
+      prepared,
+      setup,
+      ...(resume ? { source: resume.archive } : {}),
+      subscriptions: new Map(),
+      rate: 0,
+      next: 0,
+      deadline: 0,
+      checkpoint: 0,
+    }
+    p.room = room.id
+    this.tables.set(room.id, t)
+    this.publish(t)
+  }
+  private changed(t: Table, reset = false) {
+    if (reset) unready(t.room)
+    t.room.revision++
+    this.publish(t)
+  }
+  private configure(p: Peer, t: Table, setup: CreateRoom, revision: number) {
+    const { room } = t
+    check(room.host === p.user, 'HOST_ONLY')
+    check(!t.source && room.phase === 'lobby', 'SEATS_LOCKED')
+    check(room.revision === revision, 'STALE_SETTINGS')
+    check(!owns(room, p.user)?.ready, 'ALREADY_READY')
+    const mods = this.compatible(p, setup)
+    if (!mods) return
+    const options = policies(setup)
+    const changed = setup.map !== t.setup.map
+    const edition = setup.enabled.join() !== t.setup.enabled.join()
+    const members = this.members(t)
+    check(
+      members.every((m) => m.maps.has(setup.map) && !missingMods(mods, m.mods).length),
+      'INCOMPATIBLE_PLAYERS',
+    )
+    let seats = structuredClone(room.seats)
+    const overflow: string[] = []
+    if (changed) {
+      check(setup.slots.length === this.content.capacity(setup.map), 'INVALID_SLOTS')
+      setup.slots.fill('open')
+      seats = roster(this.content, setup)
+      const people = room.seats
+        .filter((s) => s.user)
+        .sort((a, b) => Number(b.user === p.user) - Number(a.user === p.user))
+      for (const [i, s] of people.entries()) {
+        const target = seats[i]
+        if (!target) {
+          overflow.push(s.user!)
+          continue
+        }
+        target.user = s.user!
+        target.connected = true
+        target.team = s.team
+        if (!edition) target.country = s.country
+      }
+    } else if (edition) {
+      const defaults = roster(this.content, setup)
+      for (const s of seats) s.country = defaults[s.player - 1]!.country
+    }
+    const config = arrange(this.content, setup, seats, room.host)
+    const prepared = this.content.prepare(config)
+    for (const s of seats) if (s.bot && !prepared.bots.includes(s.bot)) delete s.bot
+    if (options.spectators === 'off') {
+      check(!room.audience.some((a) => a.user === room.host), 'HOST_SPECTATING')
+      for (const a of room.audience) this.drop(t, a.user)
+    }
+    for (const user of overflow) {
+      if (options.spectators !== 'off' && room.audience.length < spectatorLimit)
+        room.audience.push({ user, progress: 0 })
+      else this.drop(t, user)
+    }
+    t.setup = config
+    t.prepared = prepared
+    Object.assign(room, {
+      seats,
+      mods,
+      seed: setup.seed,
+      policies: options,
+      launch: prepared.launch,
+      bots: prepared.bots,
+    })
+    this.changed(t, true)
+  }
+  private join(p: Peer, id: string, n: number) {
+    const t = this.tables.get(id)
+    check(!p.room && t, 'ROOM_UNAVAILABLE')
+    const { room } = t
+    if (!requireMods(p, room.mods, room.launch.map.hash)) return
+    const target = slot(room, n)
+    check(
+      !target.closed && !target.bot && !target.connected && (!target.user || target.user === p.user),
+      'SEAT_NOT_OPEN',
+    )
+    check(
+      room.phase === 'lobby' || (room.phase === 'paused' && target.user === p.user),
+      'ALREADY_STARTED',
+    )
+    check(!room.seats.some((s) => s.user === p.user && s !== target), 'RESERVED_SEAT')
+    p.room = id
+    Object.assign(target, { user: p.user, connected: true })
+    this.changed(t)
+    if (t.game) this.bind(t, p)
+  }
+  private watch(p: Peer, id: string) {
+    const t = this.tables.get(id)
+    check(t && (!p.room || p.room === id), 'ROOM_UNAVAILABLE')
+    const { room } = t
+    check(room.policies.spectators !== 'off' && room.phase !== 'ended', 'NO_SPECTATORS')
+    check(room.audience.length < spectatorLimit, 'SPECTATORS_FULL')
+    check(!room.audience.some((s) => s.user === p.user), 'ALREADY_IN_ROOM')
+    if (!requireMods(p, room.mods, room.launch.map.hash)) return
+    const own = owns(room, p.user)
+    if (own) {
+      check(!t.source && room.phase === 'lobby', 'SEATS_LOCKED')
+      check(!own.ready, 'ALREADY_READY')
+      delete own.user
+      delete own.connected
+    } else check(!room.seats.some((s) => s.user === p.user), 'RESERVED_SEAT')
+    room.audience.push({ user: p.user, progress: 0 })
+    p.room = id
+    if (own) this.changed(t)
+    else this.publish(t)
+    if (t.game) this.bind(t, p)
+  }
+  private grant(t: Table, p: Peer, focus?: number): ViewGrant {
+    const game = t.game!,
+      { room } = t
+    const own = owns(room, p.user)
+    const readOnly = !own || !!own.defeated
+    let choices: number[]
+    if (!own) {
+      choices = [...game.players]
+      if (room.policies.spectators === 'all') choices.unshift(0)
+    } else if (own.defeated) {
+      const teams = game.rules.map.match!.teams
+      choices = defeatViews(game.players, teams, own.player, room.policies.defeated)
+    } else choices = [own.player]
+    const selected = focus ?? choices[0]!
+    check(choices.includes(selected), 'FORBIDDEN_SEAT')
+    return { focus: selected, choices, readOnly }
+  }
+  // A new grant always starts with a fresh projection. A joining spectator
+  // receives no live deltas until it has actually bound its WebSocket seat.
+  private bind(t: Table, p: Peer, change = false, focus?: number) {
+    const game = t.game!,
+      grant = this.grant(t, p, focus)
+    const output = grant.focus === 0 ? game.overview() : game.observe(grant.focus)
+    const view = output.query()
+    const user = p.user
+    t.subscriptions.get(user)?.close()
+    if (change) p.send({ type: 'projection', grant, view })
+    else
+      p.send({
+        type: 'begin',
+        room: t.room,
+        player: view.info.player,
+        hash: game.simulationHash,
+        view,
+        rate: t.rate,
+        grant,
+      })
+    if (!change && t.room.audience.some((a) => a.user === user)) return
+    let previous = view.info
+    let delta: Delta<Row, Info> | undefined
+    let events: readonly Signal[] = []
+    const flush = () => {
+      if (!delta) return
+      const frame = encodeFrame(previous, delta, events)
+      previous = delta.info
+      delta = undefined
+      events = []
+      p.send(frame)
+    }
+    const close = output.subscribe(['state', 'events'], (note) => {
+      if (note.kind === 'delta') {
+        flush()
+        delta = note
+      } else if (note.kind === 'events') events = note.events
+    })
+    t.subscriptions.set(user, { close, flush })
+  }
+  private start(t: Table) {
+    const { room } = t
+    check(room.phase === 'lobby', 'ALREADY_STARTED')
+    check(
+      room.seats.filter(occupied).length >= 2 && room.seats.every((s) => !s.user || s.connected),
+      'WAITING_FOR_PLAYERS',
+    )
+    check(
+      room.seats.every((s) => !s.user || s.ready),
+      'NOT_READY',
+    )
+    room.phase = 'confirming'
+    this.changed(t)
+    if (!room.seats.some((s) => s.user)) this.launch(t)
+  }
+  private launch(t: Table) {
+    const { room } = t
+    try {
+      const seats = room.seats.filter(occupied).map((s, i) => ({ ...s, player: i + 1, progress: 0 }))
+      const setup = t.source ? t.setup : arrange(this.content, t.setup, seats, room.host)
+      const prepared = t.source ? t.prepared : this.content.prepare(setup)
+      const game = localMatch(prepared.packs, prepared.id, setup.seed, false, {
+        multiplayer: true,
+        strategies: seats.map((s) => s.bot ?? 'manual'),
+        ...(prepared.controllers ? { controllers: prepared.controllers } : {}),
+        ...(t.source ? { file: t.source } : {}),
+      })
+      try {
+        check(
+          game.players.length === seats.length && game.players.every((id, i) => id === seats[i]!.player),
+          'PLAYER_MISMATCH',
+        )
+        for (const s of seats)
+          if (s.user && game.observe(s.player).query().info.economy?.eliminated) s.defeated = true
+        setup.policies = room.policies
+        this.library.start({ ...room, seats }, setup)
+      } catch (e) {
+        game.close()
+        throw e
+      }
+      room.seats = seats
+      room.launch = prepared.launch
+      t.setup = setup
+      t.game = game
+      t.rate = game.rules.tickRate * prepared.rate
+      t.deadline = Date.now() + 120000
+      t.checkpoint = game.nextTick
+      room.phase = 'loading'
+      this.publish(t)
+      for (const p of this.members(t)) this.bind(t, p)
+    } catch (e) {
+      this.changed(t, true)
+      throw e
+    }
+  }
+  private loaded(t: Table) {
+    const { room } = t
+    if (!['loading', 'paused'].includes(room.phase)) return
+    if (!room.seats.every((s) => !s.user || (s.connected ? s.progress === 100 : !!s.defeated))) return
+    if (!room.seats.some((s) => s.user) && !room.audience.some((a) => a.progress === 100)) return
+    room.phase = 'playing'
+    t.next = performance.now()
+    t.deadline = 0
+  }
+  private ready(p: Peer, t: Table, id: string, hash: string) {
+    const spectator = t.room.audience.find((a) => a.user === p.user)
+    const member = spectator ?? owns(t.room, p.user)
+    check(
+      member &&
+        member.progress !== 100 &&
+        t.room.id === id &&
+        t.game &&
+        (['loading', 'paused'].includes(t.room.phase) || (spectator && t.room.phase === 'playing')),
+      'NOT_LOADING',
+    )
+    check(t.game.simulationHash === hash, 'INCOMPATIBLE_RULES')
+    if (spectator) this.bind(t, p, true)
+    member.progress = 100
+    this.loaded(t)
+    this.publish(t)
+  }
+  private defeats(t: Table) {
+    if (!t.game || t.game.ended) return
+    let changed = false
+    for (const s of t.room.seats) {
+      if (!s.user || s.defeated || !t.game.observe(s.player).query().info.economy?.eliminated) continue
+      s.defeated = true
+      changed = true
+      if (s.connected) this.bind(t, this.users.get(s.user)!, true)
+    }
+    if (changed) this.publish(t)
+  }
+  private save(t: Table, automatic: boolean) {
+    const game = t.game!
+    check(!game.ended, 'GAME_OVER')
+    const entry = this.library.save(
+      t.room,
+      game.nextTick,
+      game.saveGame(t.room.launch),
+      'save',
+      automatic,
+    )
+    t.checkpoint = game.nextTick
+    if (!automatic) this.broadcast(t, { type: 'saved', entry })
+  }
+  private finish(t: Table) {
+    const game = t.game!
+    const data = game.recording(t.room.launch)
+    if (t.room.policies.publicReplay) this.library.save(t.room, game.nextTick, data, 'replay', true)
+    for (const p of this.members(t))
+      if (owns(t.room, p.user)) p.send({ type: 'recording', name: t.room.name, data })
+    this.library.finish(t.room, game.ended ? game.results()[0]?.outcome : null)
+    if (game.ended) {
+      t.room.phase = 'ended'
+      this.broadcast(t, { type: 'results', results: game.results() })
+      this.publish(t)
+    }
+  }
+  private remove(t: Table, reason: string) {
+    this.tables.delete(t.room.id)
+    try {
+      if (t.game && !t.game.ended) {
+        this.save(t, true)
+        this.finish(t)
+      }
+    } finally {
+      for (const sub of t.subscriptions.values()) sub.close()
+      t.game?.close()
+      for (const peer of this.users.values())
+        if (peer.room === t.room.id) {
+          delete peer.room
+          peer.send({ type: 'left', reason })
+        }
+      for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+    }
+  }
+  private leave(p: Peer, disconnected = false) {
+    const t = p.room && this.tables.get(p.room)
+    if (!t) return
+    const { room } = t
+    const seat = owns(room, p.user)
+    if (seat && !seat.defeated && t.game && room.phase !== 'ended' && !disconnected) {
+      this.remove(t, 'PLAYER_LEFT')
+      return
+    }
+    this.drop(t, p.user, 'LEFT')
+    if (seat) {
+      delete seat.connected
+      delete seat.ready
+      delete seat.confirmed
+      seat.progress = 0
+      if (!t.game && !t.source) delete seat.user
+      if (room.phase === 'confirming') unready(room)
+    }
+    const next = this.members(t)
+    if (t.game && seat && !seat.defeated && room.phase !== 'ended') {
+      room.phase = 'paused'
+      t.deadline = Date.now() + 90000
+      this.save(t, true)
+    } else if (!next.length && room.phase !== 'paused') {
+      this.remove(t, 'EMPTY')
+      return
+    } else if (room.host === p.user && next.length) {
+      room.host = next.find((m) => owns(room, m.user))?.user ?? next[0]!.user
+    }
+    if (seat) room.revision++
+    if (seat?.defeated) this.loaded(t)
+    this.publish(t)
+  }
+  disconnect(p: Peer) {
+    if (this.users.get(p.user) !== p) return
+    this.users.delete(p.user)
+    this.leave(p, true)
+  }
+  receive(p: Peer, raw: unknown) {
+    check(record(raw) && typeof raw.type === 'string', 'INVALID_MESSAGE')
+    const msg = raw as unknown as ClientMessage
+    if (msg.type === 'hello') return this.hello(p, msg)
+    check(p.user && this.users.get(p.user) === p, 'LOGIN_REQUIRED')
+    switch (msg.type) {
+      case 'rooms':
+        return this.list(p)
+      case 'create':
+        return this.create(p, msg.room)
+      case 'join':
+        return this.join(p, msg.room, msg.seat)
+      case 'leave':
+        return this.leave(p)
+      case 'history':
+        return p.send({ type: 'history', entries: this.library.history(p.user) })
+      case 'restore': {
+        check(!p.room, 'ALREADY_IN_ROOM')
+        const stored = this.library.read(p.user, integer(msg.id, 'id', 1), 'save')
+        return this.create(p, stored.config.setup, stored)
+      }
+      case 'watch':
+        return this.watch(p, msg.room)
+      case 'search': {
+        check(!p.room && typeof msg.query === 'string' && msg.query.length <= 128, 'INVALID_SEARCH')
+        return p.send({
+          type: 'public',
+          ...this.library.search(msg.query.trim(), integer(msg.offset ?? 0, 'offset', 0)),
+        })
+      }
+      case 'download':
+      case 'replay': {
+        check(!p.room, 'ALREADY_IN_ROOM')
+        const stored = this.library.read(p.user, integer(msg.id, 'id', 1), 'replay')
+        if (msg.type === 'download')
+          p.send({ type: 'download', data: stored.text, name: stored.config.setup.name })
+        else if (requireMods(p, stored.config.mods, stored.archive.launch.map.hash))
+          p.send({ type: 'replay', data: stored.text })
+        return
+      }
+    }
+    const t = p.room && this.tables.get(p.room)
+    check(t, 'NOT_IN_ROOM')
+    const { room, game } = t
+    const own = owns(room, p.user)
+    const viewer = room.audience.find((s) => s.user === p.user)
+    check(own || viewer, 'NOT_IN_ROOM')
+    switch (msg.type) {
+      case 'chat': {
+        const text = label(msg.text, 240)
+        const time = Date.now()
+        check(!p.lastChat || time - p.lastChat >= 250, 'RATE_LIMIT')
+        p.lastChat = time
+        return this.broadcast(t, { type: 'chat', user: p.user, text, time })
+      }
+      case 'configure':
+        return this.configure(p, t, msg.room, msg.revision)
+      case 'customize': {
+        check(room.phase === 'lobby' && !t.source, 'SEATS_LOCKED')
+        const seats = customize(this.content, room, p.user, msg.seat, msg.settings)
+        const setup = arrange(this.content, t.setup, seats, room.host)
+        const prepared = this.content.prepare(setup)
+        room.seats = seats
+        room.launch = prepared.launch
+        t.setup = setup
+        t.prepared = prepared
+        return this.changed(t)
+      }
+      case 'seat': {
+        check(room.phase === 'lobby' && !t.source, 'SEATS_LOCKED')
+        check(!own?.ready, 'ALREADY_READY')
+        const target = slot(room, msg.seat)
+        check(!target.closed && !occupied(target), 'SEAT_NOT_OPEN')
+        if (own) {
+          delete own.user
+          delete own.connected
+          delete own.ready
+        }
+        if (viewer) room.audience = room.audience.filter((a) => a !== viewer)
+        target.user = p.user
+        target.connected = true
+        return this.changed(t)
+      }
+      case 'slot': {
+        check(p.user === room.host, 'HOST_ONLY')
+        check(room.phase === 'lobby' && !t.source, 'SEATS_LOCKED')
+        check(!own?.ready, 'ALREADY_READY')
+        const target = slot(room, msg.seat)
+        check(target !== own, 'SEAT_OCCUPIED')
+        check(
+          ['open', 'closed'].includes(msg.controller) || room.bots.includes(msg.controller),
+          'UNKNOWN_BOT',
+        )
+        if (target.user) {
+          check(msg.controller !== 'open', 'SEAT_OCCUPIED')
+          this.drop(t, target.user)
+          delete target.user
+          delete target.connected
+          delete target.ready
+        }
+        delete target.closed
+        delete target.bot
+        if (msg.controller === 'closed') target.closed = true
+        else if (msg.controller !== 'open') target.bot = msg.controller
+        return this.changed(t, true)
+      }
+      case 'prepare': {
+        check(room.phase === 'lobby' && own, 'SEATS_LOCKED')
+        check(msg.revision === room.revision && typeof msg.ready === 'boolean', 'STALE_SETTINGS')
+        own.ready = msg.ready
+        return this.publish(t)
+      }
+      case 'start':
+        check(room.host === p.user, 'HOST_ONLY')
+        return this.start(t)
+      case 'confirm': {
+        check(room.phase === 'confirming' && own && own.ready, 'NOT_CONFIRMING')
+        check(msg.revision === room.revision && typeof msg.accept === 'boolean', 'STALE_SETTINGS')
+        if (!msg.accept) return this.changed(t, true)
+        own.confirmed = true
+        if (room.seats.every((s) => !s.user || s.confirmed)) return this.launch(t)
+        return this.publish(t)
+      }
+      case 'progress': {
+        const member = own ?? viewer!
+        check(game && msg.room === room.id && member.progress !== 100, 'NOT_LOADING')
+        member.progress = Math.max(member.progress ?? 0, integer(msg.progress, 'progress', 0, 99))
+        return this.publish(t)
+      }
+      case 'focus': {
+        check(
+          game && msg.room === room.id && (viewer || own?.defeated) && (own ?? viewer)?.progress === 100,
+          'FORBIDDEN_SEAT',
+        )
+        return this.bind(t, p, true, integer(msg.player, 'focus', 0, room.seats.length))
+      }
+      case 'ready':
+        return this.ready(p, t, msg.room, msg.hash)
+      case 'save': {
+        check(own && !own.defeated, 'READ_ONLY_SEAT')
+        check(game && room.phase === 'playing', 'NOT_PLAYING')
+        check(!p.lastSave || Date.now() - p.lastSave >= 3000, 'RATE_LIMIT')
+        p.lastSave = Date.now()
+        return this.save(t, false)
+      }
+      case 'input':
+      case 'mod': {
+        check(msg.room === room.id && room.phase === 'playing' && game && !game.ended, 'NOT_PLAYING')
+        check(own && !own.defeated, 'READ_ONLY_SEAT')
+        let intent
+        if (msg.type === 'mod') {
+          const input = t.setup.enabled.includes(msg.mod) && this.content.extension(msg.mod)?.input
+          check(input, 'UNKNOWN_MOD_PROTOCOL')
+          intent = input(msg.data)
+        } else intent = msg.intent
+        check(
+          record(intent) && typeof intent.type === 'string' && record(intent.payload),
+          'INVALID_INPUT',
+        )
+        check(game.send(own.player, { type: intent.type, payload: intent.payload }), 'READ_ONLY_SEAT')
+        return
+      }
+      default:
+        throw Error('UNKNOWN_MESSAGE')
+    }
+  }
+  poll(now = performance.now()) {
+    for (const t of this.tables.values()) {
+      try {
+        if (t.deadline && Date.now() > t.deadline) {
+          this.remove(t, 'TIMEOUT')
+          continue
+        }
+        if (t.room.phase !== 'playing' || now < t.next) continue
+        const game = t.game!
+        // Bound catch-up and stay below the output queue's 16-notice limit.
+        const ticks = Math.min(7, 1 + Math.floor(((now - t.next) * t.rate) / 1000))
+        t.next = Math.max(now - 100, t.next + (ticks * 1000) / t.rate)
+        game.advance(ticks)
+        queueMicrotask(() => {
+          if (!this.tables.has(t.room.id)) return
+          try {
+            for (const sub of t.subscriptions.values()) sub.flush()
+            this.defeats(t)
+            if (game.ended) this.finish(t)
+            else if (game.nextTick - t.checkpoint >= Math.max(1800, 60 * t.rate)) this.save(t, true)
+          } catch (e) {
+            this.failed(t, e)
+          }
+        })
+      } catch (e) {
+        this.failed(t, e)
+      }
+    }
+  }
+  private failed(t: Table, e: unknown) {
+    console.error('Room failed', t.room.id, e)
+    if (this.tables.has(t.room.id))
+      try {
+        this.remove(t, 'SERVER_ERROR')
+      } catch (err) {
+        console.error(err)
+      }
+  }
+  close() {
+    for (const table of this.tables.values())
+      try {
+        this.remove(table, 'SERVER_CLOSED')
+      } catch (e) {
+        console.error(e)
+      }
+    this.users.clear()
+  }
+}
