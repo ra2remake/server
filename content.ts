@@ -129,6 +129,27 @@ export function serverContent(options: ContentOptions) {
       warnings.push(folder + ' ' + (error instanceof Error ? error.message : 'INVALID_PACKAGE'))
     }
   }
+  // Local administrator-installed maps only. Never accept paths or map bytes from peers.
+  const library = resolve(process.env.RTS_USER_DATA ?? resolve(options.root, '.local'), 'library/maps')
+  const userIndex = resolve(library, 'index.json')
+  if (existsSync(userIndex))
+    try {
+      const rows: GameMap[] = JSON.parse(readFileSync(userIndex, 'utf8'))
+      for (const entry of rows) {
+        if (
+          !entry ||
+          entry.sourcePack !== 'user' ||
+          !hex.test(entry.hash) ||
+          !hex.test(entry.checksum) ||
+          maps.has(entry.hash)
+        )
+          continue
+        const file = resolve(library, entry.hash + '.json.gz')
+        if (existsSync(file)) maps.set(entry.hash, [{ entry, file }])
+      }
+    } catch {
+      warnings.push('INVALID_USER_MAP_INDEX')
+    }
   const refs = [...mods.values()].map(({ pack, pkg }) => modRef(pack, pkg.network))
   const loadBot = (folder: string) => {
     const path = packageFile(scope + folder + '/bots.js', packages)
@@ -141,6 +162,7 @@ export function serverContent(options: ContentOptions) {
     maps: [...maps.keys()],
     bots,
     extension: (id: string) => mods.get(id)?.extension,
+    lobby: (hash: string) => maps.get(hash)?.[0]?.entry.lobby,
     capacity: (hash: string) => maps.get(hash)?.[0]?.entry.players ?? 0,
     driver: (setup: CreateRoom) =>
       setup.enabled.map((id) => mods.get(id)?.extension).find((ext) => ext?.prepare),
@@ -151,7 +173,9 @@ export function serverContent(options: ContentOptions) {
         return mod
       })
       const providers = maps.get(setup.map)
-      const map = providers?.find((p) => setup.enabled.includes(p.entry.sourcePack!))
+      const map = providers?.find(
+        (p) => p.entry.sourcePack === 'user' || setup.enabled.includes(p.entry.sourcePack!),
+      )
       check(map, 'MAP_NOT_AVAILABLE')
       const drivers = active.flatMap((p) => (p.extension?.prepare ? [p.extension.prepare] : []))
       check(drivers.length === 1, 'MISSING_OR_CONFLICTING_RULES')

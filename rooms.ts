@@ -1,3 +1,5 @@
+import { allied } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Beacon } from '@ra2remake/engine/apps/network.js'
 import { randomUUID } from 'node:crypto'
 import { check, integer, record } from '@ra2remake/engine/packages/contracts/data.js'
 import { localMatch, type LocalMatch, type Archive } from '@ra2remake/engine/apps/local-match.js'
@@ -27,6 +29,7 @@ export interface Peer {
   maps: Set<string>
   room?: string
   lastChat?: number
+  lastTaunt?: number
   lastSave?: number
 }
 type Prepared = ReturnType<Content['prepare']>
@@ -40,6 +43,8 @@ type Table = {
   rate: number
   next: number
   deadline: number
+  beacons?: Beacon[]
+  nextBeacon?: number
   checkpoint: number
 }
 const label = (s: unknown, max: number) => {
@@ -78,8 +83,11 @@ function checkSetup(setup: CreateRoom) {
     Array.isArray(colors) &&
       (!colors.length ||
         (colors.length === slots.length + 1 &&
-          new Set(colors.slice(1).map((c) => String(c).toLowerCase())).size === slots.length &&
-          colors.every((c) => typeof c === 'string' && /^#[a-f0-9]{6}$/i.test(c)))),
+          new Set(colors.slice(1).map((c, i) => (c === '?' ? i : String(c).toLowerCase()))).size ===
+            slots.length &&
+          colors.every(
+            (c, i) => typeof c === 'string' && ((i > 0 && c === '?') || /^#[a-f0-9]{6}$/i.test(c)),
+          ))),
     'INVALID_COLORS',
   )
   check(slots[integer(setup.seat, 'seat', 1, slots.length) - 1] === 'open', 'SEAT_NOT_OPEN')
@@ -188,6 +196,7 @@ export class Rooms {
     check(!p.room && this.tables.size < 64, 'ROOM_UNAVAILABLE')
     const mods = this.compatible(p, setup, resume?.config.mods)
     if (!mods) return
+    if (!resume) delete setup.seatIds
     const prepared = this.content.prepare(setup)
     const seats = roster(this.content, setup)
     for (const s of seats) {
@@ -243,6 +252,7 @@ export class Rooms {
     check(!owns(room, p.user)?.ready, 'ALREADY_READY')
     const mods = this.compatible(p, setup)
     if (!mods) return
+    delete setup.seatIds
     const options = policies(setup)
     const changed = setup.map !== t.setup.map
     const edition = setup.enabled.join() !== t.setup.enabled.join()
@@ -254,7 +264,11 @@ export class Rooms {
     let seats = structuredClone(room.seats)
     const overflow: string[] = []
     if (changed) {
-      check(setup.slots.length === this.content.capacity(setup.map), 'INVALID_SLOTS')
+      check(
+        setup.slots.length ===
+          (this.content.lobby(setup.map)?.maxPlayers ?? this.content.capacity(setup.map)),
+        'INVALID_SLOTS',
+      )
       setup.slots.fill('open')
       seats = roster(this.content, setup)
       const people = room.seats
@@ -268,8 +282,9 @@ export class Rooms {
         }
         target.user = s.user!
         target.connected = true
-        target.team = s.team
-        if (!edition) target.country = s.country
+        const fixed = this.content.lobby(setup.map)?.seats?.[i]
+        if (fixed?.team === undefined) target.team = s.team
+        if (!edition && !fixed?.country) target.country = s.country
       }
     } else if (edition) {
       const defaults = roster(this.content, setup)
@@ -359,6 +374,10 @@ export class Rooms {
   }
   // A new grant always starts with a fresh projection. A joining spectator
   // receives no live deltas until it has actually bound its WebSocket seat.
+  private markers(t: Table, p: Peer) {
+    const seat = owns(t.room, p.user)
+    return seat ? (t.beacons ?? []).filter((b) => allied(t.game!.rules, b.owner, seat.player)) : []
+  }
   private bind(t: Table, p: Peer, change = false, focus?: number) {
     const game = t.game!,
       grant = this.grant(t, p, focus)
@@ -370,6 +389,7 @@ export class Rooms {
     else
       p.send({
         type: 'begin',
+        beacons: this.markers(t, p),
         room: t.room,
         player: view.info.player,
         hash: game.simulationHash,
@@ -401,7 +421,9 @@ export class Rooms {
     const { room } = t
     check(room.phase === 'lobby', 'ALREADY_STARTED')
     check(
-      room.seats.filter(occupied).length >= 2 && room.seats.every((s) => !s.user || s.connected),
+      room.seats.filter(occupied).length >=
+        Math.max(2, this.content.lobby(room.launch.map.hash)?.minPlayers ?? 1) &&
+        room.seats.every((s) => !s.user || s.connected),
       'WAITING_FOR_PLAYERS',
     )
     check(
@@ -417,7 +439,10 @@ export class Rooms {
     try {
       const seats = room.seats.filter(occupied).map((s, i) => ({ ...s, player: i + 1, progress: 0 }))
       const setup = t.source ? t.setup : arrange(this.content, t.setup, seats, room.host)
+      if (!t.source && this.content.lobby(setup.map)?.seats)
+        setup.seatIds = room.seats.filter(occupied).map((s) => s.player)
       const prepared = t.source ? t.prepared : this.content.prepare(setup)
+      prepared.resolvedSeats?.forEach((seat, i) => Object.assign(seats[i]!, seat))
       const game = localMatch(prepared.packs, prepared.id, setup.seed, false, {
         multiplayer: true,
         strategies: seats.map((s) => s.bot ?? 'manual'),
@@ -619,6 +644,45 @@ export class Rooms {
     const viewer = room.audience.find((s) => s.user === p.user)
     check(own || viewer, 'NOT_IN_ROOM')
     switch (msg.type) {
+      case 'taunt':
+      case 'beacon':
+      case 'removeBeacon': {
+        check(
+          game && msg.room === room.id && room.phase === 'playing' && own && !own.defeated,
+          'NOT_PLAYING',
+        )
+        const owner = own.player
+        if (msg.type === 'taunt') {
+          const clip = integer(msg.clip, 'clip', 0, 8)
+          const now = Date.now()
+          if (p.lastTaunt && now - p.lastTaunt < 250) return
+          p.lastTaunt = now
+          return this.broadcast(t, { type: 'taunt', player: owner, clip })
+        }
+        const points = (t.beacons ??= [])
+        if (msg.type === 'beacon') {
+          const x = integer(msg.x, 'x', 0, game.rules.map.width - 1),
+            y = integer(msg.y, 'y', 0, game.rules.map.height - 1)
+          const text = msg.text === '' ? '' : label(msg.text, 80)
+          if (points.filter((b) => b.owner === owner).length >= 5)
+            points.splice(
+              points.findIndex((b) => b.owner === owner),
+              1,
+            )
+          t.nextBeacon = (t.nextBeacon ?? 0) + 1
+          points.push({ id: t.nextBeacon, owner, x, y, text })
+        } else {
+          const at = points.findIndex((b) => b.id === msg.id && b.owner === owner)
+          check(at !== -1, 'INVALID_BEACON')
+          points.splice(at, 1)
+        }
+        for (const peer of this.members(t)) {
+          const seat = owns(room, peer.user)
+          if (seat && allied(game.rules, owner, seat.player))
+            peer.send({ type: 'beacons', points: this.markers(t, peer) })
+        }
+        return
+      }
       case 'chat': {
         const text = label(msg.text, 240)
         const time = Date.now()

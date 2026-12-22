@@ -70,22 +70,29 @@ export function customize(
   )
   const seats = structuredClone(room.seats)
   const next = seats[n - 1]!
-  if (changes.country !== undefined) next.country = identifier(changes.country, 'country')
+  if (changes.country !== undefined)
+    next.country = ['?', '?allies', '?soviet'].includes(changes.country)
+      ? changes.country
+      : identifier(changes.country, 'country')
   if (changes.team !== undefined) {
-    const team = integer(changes.team, 'team', 0, 16)
+    const team = integer(changes.team, 'team', -1, 8)
     next.team = team
   }
   if (changes.position !== undefined) {
-    const pos = integer(changes.position, 'position', 0, content.capacity(room.launch.map.hash) - 1)
-    const other = seats.find((s) => s !== next && s.position === pos)
+    const pos = integer(changes.position, 'position', -1, content.capacity(room.launch.map.hash) - 1)
+    const other = seats.find((s) => pos >= 0 && s !== next && s.position === pos)
     check(!other || !occupied(other), 'POSITION_CONFLICT')
     if (other) other.position = next.position
     next.position = pos
   }
   if (changes.color !== undefined) {
-    check(typeof changes.color === 'string' && /^#[a-f0-9]{6}$/i.test(changes.color), 'INVALID_COLORS')
+    check(
+      typeof changes.color === 'string' &&
+        (changes.color === '?' || /^#[a-f0-9]{6}$/i.test(changes.color)),
+      'INVALID_COLORS',
+    )
     const color = changes.color.toLowerCase()
-    const other = seats.find((s) => s !== next && s.color === color)
+    const other = seats.find((s) => color !== '?' && s !== next && s.color === color)
     check(!other || !occupied(other), 'COLOR_CONFLICT')
     if (other) other.color = next.color
     next.color = color
