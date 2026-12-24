@@ -67,6 +67,10 @@ export interface ContentOptions {
   assets?: string
   packages?: ReadonlyMap<string, Candidate>
 }
+// Workers must load the same installed packages. Never transfer executable
+// hooks or accept package locations from a client.
+const sources = new WeakMap<object, ContentOptions>()
+export const sourceOf = (content: Content) => sources.get(content)
 export function serverContent(options: ContentOptions) {
   const packages = options.packages ?? scanPackages(options.root)
   const developer = [...packages.values()].some((p) => p.local && p.name !== scope + 'server')
@@ -155,7 +159,7 @@ export function serverContent(options: ContentOptions) {
     const path = packageFile(scope + folder + '/bots.js', packages)
     return path ? load(path) : undefined
   }
-  return {
+  const content = {
     developer,
     warnings,
     mods: refs,
@@ -200,5 +204,7 @@ export function serverContent(options: ContentOptions) {
       })
     },
   }
+  sources.set(content, { root: options.root, assets, packages })
+  return content
 }
 export type Content = ReturnType<typeof serverContent>

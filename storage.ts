@@ -60,9 +60,11 @@ export class Library {
         if (seat.user) this.db.run('INSERT INTO players VALUES(?,?,?)', [room.id, seat.user, seat.player])
     })
   }
-  save(room: Room, tick: number, text: string, kind: Archive['kind'], automatic: boolean) {
+  // Dedicated room processes already send the gzip blob. Inline rooms
+  // pass the original archive, using the same on-disk representation.
+  save(room: Room, tick: number, file: string | Buffer, kind: Archive['kind'], automatic: boolean) {
     const time = Date.now()
-    const data = gzipSync(text, { level: 2 })
+    const data = typeof file === 'string' ? gzipSync(file, { level: 2 }) : file
     const id = this.transaction(() => {
       if (automatic)
         this.db.run('DELETE FROM files WHERE match=? AND kind=? AND automatic=1', [room.id, kind])

@@ -5,6 +5,7 @@ import { check, integer, record } from '@ra2remake/engine/packages/contracts/dat
 import { localMatch, type LocalMatch, type Archive } from '@ra2remake/engine/apps/local-match.js'
 import {
   defeatViews,
+  maxInputBatch,
   missingMods,
   networkVersion,
   type ClientMessage,
@@ -16,14 +17,30 @@ import {
   type ViewGrant,
 } from '@ra2remake/engine/apps/network.js'
 import { arrange, customize, occupied, owns, policies, roster, slot, unready } from './roster.js'
-import { encodeFrame } from '@ra2remake/engine/apps/network-output.js'
-import type { Delta } from '@ra2remake/engine/packages/output/index.js'
+import { encodeFrame, SharedEdits } from '@ra2remake/engine/apps/network-output.js'
+import type { Delta, ObservationPort } from '@ra2remake/engine/packages/output/index.js'
 import type { Row, Info, Signal } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Content } from './content.js'
-import type { Library, StoredRoom } from './storage.js'
+import { sourceOf, type Content } from './content.js'
+import type { Encoded } from './socket-writer.js'
+import type { StoredRoom } from './storage.js'
+import { RoomProcess, type RoomChannel, type Store } from './room-process.js'
+
+export function inputCount(intents: unknown) {
+  check(Array.isArray(intents) && intents.length > 0 && intents.length <= maxInputBatch, 'INVALID_INPUT')
+  return intents.length
+}
+export function failure(error: unknown): ServerMessage {
+  const code = error instanceof Error ? (error.message.split(' ')[0] ?? '') : ''
+  return { type: 'error', code: /^[A-Z][A-Z0-9_]{1,64}$/.test(code) ? code : 'INVALID_MESSAGE' }
+}
+
+function fileTooLarge(error: unknown) {
+  return error instanceof Error && error.message === 'FILE_TOO_LARGE'
+}
 
 export interface Peer {
   send: (message: ServerMessage) => void
+  sendEncoded?: (data: Encoded) => void
   user: string
   mods: ModRef[]
   maps: Set<string>
@@ -33,13 +50,49 @@ export interface Peer {
   lastSave?: number
 }
 type Prepared = ReturnType<Content['prepare']>
+type Relay = (peers: ReadonlySet<Peer>, data: Encoded) => void
+// A player and any spectators with the same grant consume one authorized
+// stream. Keep the grant, private state, events and history separate.
+// Other streams may reuse edits between identical public values only.
+function stream(output: ObservationPort<Row, Info, Signal>, relay?: Relay, shared?: SharedEdits) {
+  const peers = new Set<Peer>()
+  const view = output.query()
+  const rows = new Map(view.rows.map((row) => [row.id, row]))
+  let previous = view.info
+  let delta: Delta<Row, Info> | undefined
+  let events: readonly Signal[] = []
+  const flush = () => {
+    if (!delta) return
+    const frame = encodeFrame(previous, delta, events, rows, shared)
+    for (const id of delta.leftVisibility) rows.delete(id)
+    for (const row of delta.rows) rows.set(row.id, row)
+    previous = delta.info
+    delta = undefined
+    events = []
+    if (relay) relay(peers, JSON.stringify(frame))
+    else for (const peer of peers) peer.send(frame)
+  }
+  const close = output.subscribe(['state', 'events'], (note) => {
+    if (note.kind === 'delta') {
+      flush()
+      delta = note
+    } else if (note.kind === 'events') events = note.events
+  })
+  return { peers, flush, close }
+}
 type Table = {
   room: Room
   setup: CreateRoom
-  prepared: Prepared
+  // A restored lobby has fixed seats. Ordinary lobbies always prepare a
+  // new match with the final seats, so need not retain the parsed map.
+  restoredSetup?: Prepared
   source?: Archive
+  saved?: string
+  worker?: RoomChannel
   game?: LocalMatch
-  subscriptions: Map<string, { close: () => void; flush: () => void }>
+  subscriptions: Map<string, { close: () => void }>
+  streams: Map<number, ReturnType<typeof stream>>
+  shared?: SharedEdits
   rate: number
   next: number
   deadline: number
@@ -105,10 +158,39 @@ function requireMods(peer: Peer, mods: ModRef[], map: string) {
 export class Rooms {
   private readonly users = new Map<string, Peer>()
   private readonly tables = new Map<string, Table>()
+  private readonly workers = new Set<RoomProcess>()
   constructor(
     private readonly content: Content,
-    private readonly library: Library,
+    private readonly library: Store,
+    private readonly workerLimit = 0,
+    private readonly notify?: (room?: Room) => void,
+    private readonly relay?: Relay,
   ) {}
+  // Only the parent authenticates users. Each child-side Rooms instance
+  // adopts one room and runs the same authority, grants and timeout rules.
+  attach(peer: Peer) {
+    check(this.notify && !this.users.has(peer.user), 'INVALID_CONNECTION')
+    this.users.set(peer.user, peer)
+  }
+  adopt(room: Room, setup: CreateRoom, source?: Archive) {
+    check(
+      this.notify && !this.tables.size && !missingMods(room.mods, this.content.mods).length,
+      'INVALID_ROOM',
+    )
+    const table: Table = {
+      room,
+      setup,
+      ...(source ? { source } : {}),
+      subscriptions: new Map(),
+      streams: new Map(),
+      rate: 0,
+      next: 0,
+      deadline: 0,
+      checkpoint: 0,
+    }
+    this.tables.set(room.id, table)
+    this.launch(table)
+  }
   private list(p: Peer) {
     p.send({
       type: 'rooms',
@@ -116,6 +198,7 @@ export class Rooms {
     })
   }
   private publish(t: Table) {
+    this.notify?.(t.room)
     for (const peer of this.users.values()) {
       if (peer.room === t.room.id) peer.send({ type: 'room', room: t.room })
       else if (!peer.room) this.list(peer)
@@ -192,7 +275,11 @@ export class Rooms {
     if (!requireMods(p, required ?? mods, setup.map)) return
     return mods
   }
-  private create(p: Peer, setup: CreateRoom, resume?: { archive: Archive; config: StoredRoom }) {
+  private create(
+    p: Peer,
+    setup: CreateRoom,
+    resume?: { archive: Archive; config: StoredRoom; text: string },
+  ) {
     check(!p.room && this.tables.size < 64, 'ROOM_UNAVAILABLE')
     const mods = this.compatible(p, setup, resume?.config.mods)
     if (!mods) return
@@ -226,10 +313,10 @@ export class Rooms {
     check(owns(room, p.user), 'NOT_A_PARTICIPANT')
     const t: Table = {
       room,
-      prepared,
       setup,
-      ...(resume ? { source: resume.archive } : {}),
+      ...(resume ? { source: resume.archive, saved: resume.text, restoredSetup: prepared } : {}),
       subscriptions: new Map(),
+      streams: new Map(),
       rate: 0,
       next: 0,
       deadline: 0,
@@ -303,7 +390,6 @@ export class Rooms {
       else this.drop(t, user)
     }
     t.setup = config
-    t.prepared = prepared
     Object.assign(room, {
       seats,
       mods,
@@ -317,6 +403,7 @@ export class Rooms {
   private join(p: Peer, id: string, n: number) {
     const t = this.tables.get(id)
     check(!p.room && t, 'ROOM_UNAVAILABLE')
+    if (t.worker) return t.worker.receive(p, { type: 'join', room: id, seat: n })
     const { room } = t
     if (!requireMods(p, room.mods, room.launch.map.hash)) return
     const target = slot(room, n)
@@ -337,6 +424,7 @@ export class Rooms {
   private watch(p: Peer, id: string) {
     const t = this.tables.get(id)
     check(t && (!p.room || p.room === id), 'ROOM_UNAVAILABLE')
+    if (t.worker) return t.worker.receive(p, { type: 'watch', room: id })
     const { room } = t
     check(room.policies.spectators !== 'off' && room.phase !== 'ended', 'NO_SPECTATORS')
     check(room.audience.length < spectatorLimit, 'SPECTATORS_FULL')
@@ -398,24 +486,19 @@ export class Rooms {
         grant,
       })
     if (!change && t.room.audience.some((a) => a.user === user)) return
-    let previous = view.info
-    let delta: Delta<Row, Info> | undefined
-    let events: readonly Signal[] = []
-    const flush = () => {
-      if (!delta) return
-      const frame = encodeFrame(previous, delta, events)
-      previous = delta.info
-      delta = undefined
-      events = []
-      p.send(frame)
-    }
-    const close = output.subscribe(['state', 'events'], (note) => {
-      if (note.kind === 'delta') {
-        flush()
-        delta = note
-      } else if (note.kind === 'events') events = note.events
+    const channel =
+      t.streams.get(grant.focus) ?? stream(output, this.relay, (t.shared ??= new SharedEdits()))
+    t.streams.set(grant.focus, channel)
+    channel.peers.add(p)
+    t.subscriptions.set(user, {
+      close() {
+        channel.peers.delete(p)
+        if (!channel.peers.size) {
+          channel.close()
+          t.streams.delete(grant.focus)
+        }
+      },
     })
-    t.subscriptions.set(user, { close, flush })
   }
   private start(t: Table) {
     const { room } = t
@@ -437,11 +520,47 @@ export class Rooms {
   private launch(t: Table) {
     const { room } = t
     try {
+      const content = sourceOf(this.content)
+      if (content && this.workerLimit) {
+        // Spread rooms over the requested processes before reusing a
+        // process. Keep expensive simulation off the socket/SQLite loop.
+        const live = [...this.workers].filter((worker) => worker.available)
+        let host: RoomProcess
+        if (live.length < this.workerLimit) {
+          host = new RoomProcess()
+          this.workers.add(host)
+          void host.done.then(() => this.workers.delete(host))
+        } else host = live.reduce((a, b) => (a.size <= b.size ? a : b))
+        const worker = host.open(
+          {
+            content,
+            room,
+            setup: t.setup,
+            ...(t.saved ? { saved: t.saved } : {}),
+          },
+          this.members(t),
+          this.library,
+          (state) => {
+            t.room = state
+            for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+          },
+        )
+        t.worker = worker
+        delete t.saved
+        delete t.source
+        delete t.restoredSetup
+        void worker.done.then(() => {
+          this.tables.delete(room.id)
+          for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+        })
+        return
+      }
+      delete t.saved
       const seats = room.seats.filter(occupied).map((s, i) => ({ ...s, player: i + 1, progress: 0 }))
       const setup = t.source ? t.setup : arrange(this.content, t.setup, seats, room.host)
       if (!t.source && this.content.lobby(setup.map)?.seats)
         setup.seatIds = room.seats.filter(occupied).map((s) => s.player)
-      const prepared = t.source ? t.prepared : this.content.prepare(setup)
+      const prepared = t.restoredSetup ?? this.content.prepare(setup)
       prepared.resolvedSeats?.forEach((seat, i) => Object.assign(seats[i]!, seat))
       const game = localMatch(prepared.packs, prepared.id, setup.seed, false, {
         multiplayer: true,
@@ -466,6 +585,8 @@ export class Rooms {
       room.launch = prepared.launch
       t.setup = setup
       t.game = game
+      delete t.restoredSetup
+      delete t.source
       t.rate = game.rules.tickRate * prepared.rate
       t.deadline = Date.now() + 120000
       t.checkpoint = game.nextTick
@@ -517,22 +638,42 @@ export class Rooms {
   private save(t: Table, automatic: boolean) {
     const game = t.game!
     check(!game.ended, 'GAME_OVER')
-    const entry = this.library.save(
-      t.room,
-      game.nextTick,
-      game.saveGame(t.room.launch),
-      'save',
-      automatic,
-    )
+    let data: string
+    try {
+      data = game.saveGame(t.room.launch)
+    } catch (error) {
+      if (!automatic || !fileTooLarge(error)) throw error
+      // Keep the last committed save and wait until the next interval.
+      t.checkpoint = game.nextTick
+      this.broadcast(t, { type: 'error', code: 'FILE_TOO_LARGE' })
+      return
+    }
+    const entry = this.library.save(t.room, game.nextTick, data, 'save', automatic)
     t.checkpoint = game.nextTick
-    if (!automatic) this.broadcast(t, { type: 'saved', entry })
+    if (!automatic && entry) this.broadcast(t, { type: 'saved', entry })
   }
   private finish(t: Table) {
     const game = t.game!
-    const data = game.recording(t.room.launch)
-    if (t.room.policies.publicReplay) this.library.save(t.room, game.nextTick, data, 'replay', true)
-    for (const p of this.members(t))
-      if (owns(t.room, p.user)) p.send({ type: 'recording', name: t.room.name, data })
+    const players = new Set(this.members(t).filter((peer) => owns(t.room, peer.user)))
+    if (players.size || t.room.policies.publicReplay) {
+      let data: string | undefined
+      try {
+        data = game.recording(t.room.launch)
+      } catch (error) {
+        // The existing file limit still applies. Failure to export a long
+        // replay must not cancel the result or the last confirmed save.
+        if (!fileTooLarge(error)) throw error
+        for (const peer of players) peer.send({ type: 'error', code: 'FILE_TOO_LARGE' })
+      }
+      if (data !== undefined) {
+        if (t.room.policies.publicReplay) this.library.save(t.room, game.nextTick, data, 'replay', true)
+        if (players.size) {
+          const message: ServerMessage = { type: 'recording', name: t.room.name, data }
+          if (this.relay) this.relay(players, Buffer.from(JSON.stringify(message)))
+          else for (const peer of players) peer.send(message)
+        }
+      }
+    }
     this.library.finish(t.room, game.ended ? game.results()[0]?.outcome : null)
     if (game.ended) {
       t.room.phase = 'ended'
@@ -556,11 +697,13 @@ export class Rooms {
           peer.send({ type: 'left', reason })
         }
       for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+      this.notify?.()
     }
   }
   private leave(p: Peer, disconnected = false) {
     const t = p.room && this.tables.get(p.room)
     if (!t) return
+    if (t.worker) return disconnected ? t.worker.disconnect(p) : t.worker.receive(p, { type: 'leave' })
     const { room } = t
     const seat = owns(room, p.user)
     if (seat && !seat.defeated && t.game && room.phase !== 'ended' && !disconnected) {
@@ -578,9 +721,12 @@ export class Rooms {
     }
     const next = this.members(t)
     if (t.game && seat && !seat.defeated && room.phase !== 'ended') {
+      // A simultaneous loss of several sockets pauses a single simulation.
+      // No commands or ticks are accepted until every seat is back.
+      const alreadyPaused = room.phase === 'paused'
       room.phase = 'paused'
       t.deadline = Date.now() + 90000
-      this.save(t, true)
+      if (!alreadyPaused || t.checkpoint !== t.game.nextTick) this.save(t, true)
     } else if (!next.length && room.phase !== 'paused') {
       this.remove(t, 'EMPTY')
       return
@@ -601,6 +747,7 @@ export class Rooms {
     const msg = raw as unknown as ClientMessage
     if (msg.type === 'hello') return this.hello(p, msg)
     check(p.user && this.users.get(p.user) === p, 'LOGIN_REQUIRED')
+    if (msg.type === 'inputs') inputCount(msg.intents)
     switch (msg.type) {
       case 'rooms':
         return this.list(p)
@@ -639,6 +786,7 @@ export class Rooms {
     }
     const t = p.room && this.tables.get(p.room)
     check(t, 'NOT_IN_ROOM')
+    if (t.worker) return t.worker.receive(p, msg)
     const { room, game } = t
     const own = owns(room, p.user)
     const viewer = room.audience.find((s) => s.user === p.user)
@@ -700,7 +848,6 @@ export class Rooms {
         room.seats = seats
         room.launch = prepared.launch
         t.setup = setup
-        t.prepared = prepared
         return this.changed(t)
       }
       case 'seat': {
@@ -781,43 +928,66 @@ export class Rooms {
         return this.save(t, false)
       }
       case 'input':
+      case 'inputs':
       case 'mod': {
         check(msg.room === room.id && room.phase === 'playing' && game && !game.ended, 'NOT_PLAYING')
         check(own && !own.defeated, 'READ_ONLY_SEAT')
-        let intent
+        let intents
         if (msg.type === 'mod') {
           const input = t.setup.enabled.includes(msg.mod) && this.content.extension(msg.mod)?.input
           check(input, 'UNKNOWN_MOD_PROTOCOL')
-          intent = input(msg.data)
-        } else intent = msg.intent
-        check(
-          record(intent) && typeof intent.type === 'string' && record(intent.payload),
-          'INVALID_INPUT',
-        )
-        check(game.send(own.player, { type: intent.type, payload: intent.payload }), 'READ_ONLY_SEAT')
+          intents = [input(msg.data)]
+        } else intents = msg.type === 'inputs' ? msg.intents : [msg.intent]
+        // Reject the entire malformed envelope before the first submit.
+        for (const intent of intents) {
+          check(
+            record(intent) && typeof intent.type === 'string' && record(intent.payload),
+            'INVALID_INPUT',
+          )
+        }
+        const submitted =
+          intents.length === 1 ? game.send(own.player, intents[0]!) : game.sendBatch(own.player, intents)
+        check(submitted, 'READ_ONLY_SEAT')
         return
       }
       default:
         throw Error('UNKNOWN_MESSAGE')
     }
   }
+  private cursor = 0
   poll(now = performance.now()) {
-    for (const t of this.tables.values()) {
+    const start = performance.now()
+    const tables = [...this.tables.values()]
+    let next = now + 10
+    for (let count = 0; count < tables.length; count++) {
+      const t = tables[this.cursor % tables.length]!
+      this.cursor = (this.cursor + 1) % tables.length
+      if (t.worker) continue
       try {
         if (t.deadline && Date.now() > t.deadline) {
           this.remove(t, 'TIMEOUT')
           continue
         }
-        if (t.room.phase !== 'playing' || now < t.next) continue
+        if (t.room.phase !== 'playing') continue
+        if (now < t.next) {
+          next = Math.min(next, t.next)
+          continue
+        }
         const game = t.game!
-        // Bound catch-up and stay below the output queue's 16-notice limit.
-        const ticks = Math.min(7, 1 + Math.floor(((now - t.next) * t.rate) / 1000))
+        // Spend at most one slow tick per turn, rotating through busy rooms.
+        // Cheap ticks can catch up within the 16-notice delivery limit.
+        const due = Math.min(7, 1 + Math.floor(((now - t.next) * t.rate) / 1000))
+        let ticks = 0
+        do {
+          game.advance()
+          ticks++
+        } while (ticks < due && !game.ended && performance.now() - start < 8)
         t.next = Math.max(now - 100, t.next + (ticks * 1000) / t.rate)
-        game.advance(ticks)
+        next = Math.min(next, t.next)
         queueMicrotask(() => {
           if (!this.tables.has(t.room.id)) return
           try {
-            for (const sub of t.subscriptions.values()) sub.flush()
+            for (const sub of t.streams.values()) sub.flush()
             this.defeats(t)
             if (game.ended) this.finish(t)
             else if (game.nextTick - t.checkpoint >= Math.max(1800, 60 * t.rate)) this.save(t, true)
@@ -825,10 +995,12 @@ export class Rooms {
             this.failed(t, e)
           }
         })
+        if (performance.now() - start >= 8) return 0
       } catch (e) {
         this.failed(t, e)
       }
     }
+    return next - now - (performance.now() - start)
   }
   private failed(t: Table, e: unknown) {
     console.error('Room failed', t.room.id, e)
@@ -839,13 +1011,18 @@ export class Rooms {
         console.error(err)
       }
   }
-  close() {
+  async workerUsage() {
+    const samples = await Promise.all([...this.workers].map((worker) => worker.usage()))
+    return samples.filter((s) => s !== undefined)
+  }
+  async close() {
     for (const table of this.tables.values())
       try {
-        this.remove(table, 'SERVER_CLOSED')
+        if (!table.worker) this.remove(table, 'SERVER_CLOSED')
       } catch (e) {
         console.error(e)
       }
     this.users.clear()
+    await Promise.all([...this.workers].map((worker) => worker.close()))
   }
 }
