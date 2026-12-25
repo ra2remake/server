@@ -159,6 +159,8 @@ export class Rooms {
   private readonly users = new Map<string, Peer>()
   private readonly tables = new Map<string, Table>()
   private readonly workers = new Set<RoomProcess>()
+  private pendingLists = new Set<Peer>()
+  private listTimer?: NodeJS.Timeout
   constructor(
     private readonly content: Content,
     private readonly library: Store,
@@ -191,17 +193,40 @@ export class Rooms {
     this.tables.set(room.id, table)
     this.launch(table)
   }
-  private list(p: Peer) {
-    p.send({
+  private directory(): ServerMessage {
+    return {
       type: 'rooms',
       rooms: [...this.tables.values()].map((t) => t.room).filter((r) => r.phase !== 'ended'),
-    })
+    }
+  }
+  private list(p: Peer) {
+    // A login or an explicit request always gets the latest state immediately.
+    this.pendingLists.delete(p)
+    p.send(this.directory())
+  }
+  // A wave of joins can otherwise put hundreds of obsolete directory
+  // snapshots ahead of a player's loading data and heartbeat. Only merge
+  // passive lobby updates. Never defer a packet for a participant.
+  private refresh(p: Peer) {
+    if (!p.sendEncoded) return this.list(p)
+    this.pendingLists.add(p)
+    this.listTimer ??= setTimeout(() => {
+      delete this.listTimer
+      const waiting = this.pendingLists
+      this.pendingLists = new Set()
+      let json: string | undefined
+      for (const peer of waiting) {
+        if (peer.room || this.users.get(peer.user) !== peer) continue
+        if (peer.sendEncoded) peer.sendEncoded((json ??= JSON.stringify(this.directory())))
+        else this.list(peer)
+      }
+    }, 100)
   }
   private publish(t: Table) {
     this.notify?.(t.room)
     for (const peer of this.users.values()) {
       if (peer.room === t.room.id) peer.send({ type: 'room', room: t.room })
-      else if (!peer.room) this.list(peer)
+      else if (!peer.room) this.refresh(peer)
     }
   }
   private hello(p: Peer, msg: Extract<ClientMessage, { type: 'hello' }>) {
@@ -542,7 +567,7 @@ export class Rooms {
           this.library,
           (state) => {
             t.room = state
-            for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+            for (const peer of this.users.values()) if (!peer.room) this.refresh(peer)
           },
         )
         t.worker = worker
@@ -551,7 +576,7 @@ export class Rooms {
         delete t.restoredSetup
         void worker.done.then(() => {
           this.tables.delete(room.id)
-          for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+          for (const peer of this.users.values()) if (!peer.room) this.refresh(peer)
         })
         return
       }
@@ -696,7 +721,7 @@ export class Rooms {
           delete peer.room
           peer.send({ type: 'left', reason })
         }
-      for (const peer of this.users.values()) if (!peer.room) this.list(peer)
+      for (const peer of this.users.values()) if (!peer.room) this.refresh(peer)
       this.notify?.()
     }
   }
@@ -739,6 +764,7 @@ export class Rooms {
   }
   disconnect(p: Peer) {
     if (this.users.get(p.user) !== p) return
+    this.pendingLists.delete(p)
     this.users.delete(p.user)
     this.leave(p, true)
   }
@@ -1022,6 +1048,9 @@ export class Rooms {
       } catch (e) {
         console.error(e)
       }
+    if (this.listTimer) clearTimeout(this.listTimer)
+    delete this.listTimer
+    this.pendingLists.clear()
     this.users.clear()
     await Promise.all([...this.workers].map((worker) => worker.close()))
   }
